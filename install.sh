@@ -754,7 +754,7 @@ run_interactive_menu() {
     )
     local -a checked=("$1" "$2")
     local tty_fd=$3
-    local cursor=0
+    local cursor=2
     local key rest i mark prefix
 
     cleanup_tty() {
@@ -763,7 +763,7 @@ run_interactive_menu() {
     trap cleanup_tty EXIT INT TERM
 
     printf '\033[?25l'
-    printf '选择要安装或更新的组件（↑/↓ 移动，空格勾选，回车确认，q 取消）：\n'
+    printf '选择要安装或更新的组件（↑/↓ 移动，空格/回车勾选，选“确认”后回车继续，q 取消）：\n'
 
     draw_menu() {
         for i in 0 1; do
@@ -779,6 +779,11 @@ run_interactive_menu() {
             fi
             printf '\r\033[K %s [%s] %-6s - %s\n' "$prefix" "$mark" "${names[i]}" "${descs[i]}"
         done
+        if (( cursor == 2 )); then
+            printf '\r\033[K > [ 确认并继续 ]\n'
+        else
+            printf '\r\033[K   [ 确认并继续 ]\n'
+        fi
     }
 
     draw_menu
@@ -793,16 +798,26 @@ run_interactive_menu() {
         if [[ $key == $'\x1b' ]]; then
             IFS= read -rsn2 -t 0.1 -u "$tty_fd" rest || rest=""
             case "$rest" in
-                '[A'|'OA') cursor=$(( (cursor + 1) % 2 )) ;;
-                '[B'|'OB') cursor=$(( (cursor + 1) % 2 )) ;;
+                '[A'|'OA') cursor=$(( (cursor + 2) % 3 )) ;;
+                '[B'|'OB') cursor=$(( (cursor + 1) % 3 )) ;;
                 *) continue ;;
             esac
-        elif [[ $key == 'k' || $key == 'K' || $key == 'j' || $key == 'J' ]]; then
-            cursor=$(( (cursor + 1) % 2 ))
+        elif [[ $key == 'k' || $key == 'K' ]]; then
+            cursor=$(( (cursor + 2) % 3 ))
+        elif [[ $key == 'j' || $key == 'J' ]]; then
+            cursor=$(( (cursor + 1) % 3 ))
         elif [[ $key == ' ' ]]; then
-            checked[cursor]=$(( 1 - checked[cursor] ))
+            if (( cursor < 2 )); then
+                checked[cursor]=$(( 1 - checked[cursor] ))
+            else
+                continue
+            fi
         elif [[ -z $key ]]; then
-            break
+            if (( cursor < 2 )); then
+                checked[cursor]=$(( 1 - checked[cursor] ))
+            else
+                break
+            fi
         elif [[ $key == 'q' || $key == 'Q' ]]; then
             cleanup_tty
             trap - EXIT INT TERM
@@ -811,7 +826,7 @@ run_interactive_menu() {
         else
             continue
         fi
-        printf '\033[2A'
+        printf '\033[3A'
         draw_menu
     done
 

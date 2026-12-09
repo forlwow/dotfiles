@@ -1,18 +1,24 @@
 # tmux 与 Bash 代理配置
 
-仓库拆分为可独立安装的两个组件：
+仓库拆分为可独立安装的两个组件，并通过单文件 `install.sh` 一键安装（无需克隆仓库）：
 
 - **`tmux`**：基础 tmux 配置及 `tma`、`tmm` 等 Bash 快捷命令。
 - **`proxy`**：Bash 代理管理与端口切换，可独立使用；同时安装了 `tmux` 组件时，自动在 tmux 状态栏显示每个 pane 对应的代理端口与环境状态。
 
-## 安装与更新
+## 一键安装与更新
 
-### 交互式安装
+### 交互式安装（推荐）
 
-在已克隆的仓库目录运行：
+直接运行单文件安装脚本（首次安装与后续更新使用同一条命令）：
 
 ```bash
-bash install.sh && source ~/.bashrc
+curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh | bash && source ~/.bashrc
+```
+
+也可以先下载或使用进程替换运行：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh) && source ~/.bashrc
 ```
 
 在交互终端中会打开组件选择菜单（`↑`/`↓` 移动，空格勾选，回车确认，`q` 取消）：
@@ -22,17 +28,17 @@ bash install.sh && source ~/.bashrc
 
 ### 非交互安装（命令行参数）
 
-脚本支持显式参数，适合自动化或非交互环境：
+适合自动化或无交互终端场景：
 
 ```bash
 # 同时安装两个组件并设置默认端口
-bash install.sh --tmux --proxy --port 7890
+curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh | bash -s -- --tmux --proxy --port 7890 && source ~/.bashrc
 
 # 仅安装 tmux 组件
-bash install.sh --tmux
+curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh | bash -s -- --tmux && source ~/.bashrc
 
 # 仅安装 proxy 组件并指定默认端口
-bash install.sh --proxy --port 17890
+curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh | bash -s -- --proxy --port 17890 && source ~/.bashrc
 ```
 
 安装脚本会自动：
@@ -51,24 +57,6 @@ sudo apt-get install tmux
 ```
 
 `source ~/.bashrc` 用于让当前 Bash 立即生效；已打开的其他 pane 也需各执行一次，新开的交互 Bash 会自动加载。
-
-### 从已有仓库更新
-
-```bash
-git pull --ff-only
-bash install.sh && source ~/.bashrc
-```
-
-因为采用复制安装，拉取更新后重新运行 `install.sh` 即可原位更新已安装组件并保留自定义配置。
-
-## 在新服务器上安装
-
-```bash
-git clone https://github.com/forlwow/dotfiles.git "$HOME/dotfiles"
-bash "$HOME/dotfiles/install.sh" && source ~/.bashrc
-```
-
-当前仓库为私有仓库，需要先配置 GitHub HTTPS 凭据或 SSH 认证（SSH 地址：`git@github.com:forlwow/dotfiles.git`）。
 
 ## 目录与备份
 
@@ -123,3 +111,18 @@ tmux 前缀是 `Ctrl+a`；先按前缀，松开后按 `d` 离开会话并让程�
 - 家目录缩写为 `~`；超长路径显示 `.../` 加末尾 32 个字符。
 
 目标环境为现代 Linux + Bash + tmux（建议 3.2 或更新版本）。
+
+## 仓库开发与构建
+
+源码按模块维护，根目录 `install.sh` 由构建脚本自动打包生成：
+
+- `components/tmux/`、`components/proxy/`：各组件源码
+- `src/install.sh.in`：安装脚本模板
+- `scripts/build.sh`：将源码内嵌打包为单文件 `install.sh`
+
+修改源码后执行以下命令重新生成并校验 `install.sh`：
+
+```bash
+bash scripts/build.sh
+bash scripts/build.sh --check
+```

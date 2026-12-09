@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh | 
 bash <(curl -fsSL https://raw.githubusercontent.com/forlwow/dotfiles/main/install.sh) && source ~/.bashrc
 ```
 
-在交互终端中会打开组件选择菜单（`↑`/`↓` 移动，空格勾选，回车确认，`q` 取消）：
+在交互终端中会打开组件选择菜单（`↑`/`↓` 移动，空格或回车勾选/取消勾选，默认光标在底部“确认并继续”，回车进入下一步，`q` 取消）：
 
 - **首次安装**默认勾选 `tmux` 和 `proxy`；**更新时**根据现有配置区块预选，未勾选的组件本次跳过。
 - 选中 `proxy` 后会提示输入默认端口：首次安装直接回车使用 **`7890`**，更新时直接回车保留 `~/.config/dotfiles/proxy.conf` 中已保存的值，也可输入 `17890` 或其他 `1–65535` 有效端口。

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Standalone installer for forlwow/dotfiles (generated from src/install.sh.in + components/).
+# Do not edit generated payloads directly if developing in the repo; run: bash scripts/build.sh
 # Install tmux and/or proxy configuration for the current user; no sudo required.
 set -euo pipefail
 
@@ -19,6 +21,490 @@ Options:
 
 Without component options in an interactive terminal, opens a selection menu.
 USAGE
+}
+
+write_tmux_conf() {
+    cat <<'__DOTFILES_EMBED_TMUX_CONF__'
+# 鼠标与快捷键
+set -g mouse on
+set -g prefix C-a
+unbind C-b
+bind C-a send-prefix
+
+# 基础设置
+set -g history-limit 10000
+set -sg escape-time 100
+set -g set-clipboard on
+set -g default-terminal "screen-256color"
+
+# 状态栏
+set -g status on
+set -g status-interval 1
+set -g status-position bottom
+set -g status-justify left
+set -g status-style "bg=#1e1e2e,fg=#cdd6f4"
+
+# 自动缩写家目录；超长时显示 .../ + 最后 32 个字符（最多 36 字符）。
+# 按字符截断，可能从目录名中间开始；不额外启动路径检测进程。
+set -g status-left-length 100
+set -g status-left "#[bg=#89b4fa]#[fg=#1e1e2e]#[bold] ❐ #S #[bg=#313244]#[fg=#74c7ec]#[bold] 📁 #{=|-32|.../:#{?#{==:#{pane_current_path},#{HOME}},~,#{s|^#{HOME}/|~/|:pane_current_path}}} #[bg=#1e1e2e]#[fg=#313244] "
+
+# 窗口标签
+setw -g window-status-format "#[fg=#6c7086]#[bg=#1e1e2e] #I:#W "
+setw -g window-status-current-format "#[bg=#45475a]#[fg=#cba6f7]#[bold] #I:#W* "
+
+# 基础右侧状态栏（仅显示时间；安装 proxy 组件后会由 proxy 区块扩展）
+set -g status-right-length 120
+set -g status-right "#[bg=#fab387]#[fg=#1e1e2e]#[bold] %H:%M "
+__DOTFILES_EMBED_TMUX_CONF__
+}
+
+write_tmux_bashrc() {
+    cat <<'__DOTFILES_EMBED_TMUX_BASHRC__'
+# tmux Bash 快捷命令
+[[ $- == *i* ]] || return 0
+
+alias tm='tmux'
+alias tma='tmux attach -t'
+alias tmn='tmux new -s'
+alias tml='tmux ls'
+alias tmk='tmux kill-session -t'
+alias tmr='tmux source-file ~/.tmux.conf && echo "tmux config reloaded!"'
+alias tmm='tmux new-session -A -s main'
+__DOTFILES_EMBED_TMUX_BASHRC__
+}
+
+write_proxy_tmux_conf() {
+    cat <<'__DOTFILES_EMBED_PROXY_TMUX_CONF__'
+# 端口检查与 ENV 分开：PORT 显示当前 pane 所选端口及其 TCP 监听状态。
+# ENV 来自当前 pane 的 Bash 同步；尚未同步时显示 ?。
+set -g status-right-length 140
+set -g status-right "#(\"#{HOME}/.config/dotfiles/tmux-proxy-status.sh\" \"#{@proxy_port}\")#[bg=#313244]#[fg=#585b70]|#[bg=#313244]#[fg=#{?#{==:#{@proxy_env},on},#a6e3a1,#{?#{==:#{@proxy_env},off},#f38ba8,#f9e2af}}] ENV:#{?#{==:#{@proxy_env},on},ON,#{?#{==:#{@proxy_env},off},OFF,?}} #[bg=#fab387]#[fg=#1e1e2e]#[bold] %H:%M "
+__DOTFILES_EMBED_PROXY_TMUX_CONF__
+}
+
+write_proxy_bashrc() {
+    cat <<'__DOTFILES_EMBED_PROXY_BASHRC__'
+# Bash 代理管理组件：由 ~/.bashrc 加载，可独立于 tmux 使用。
+[[ $- == *i* ]] || return 0
+
+_DOTFILES_PROXY_BUILTIN_PORT=7890
+_DOTFILES_PROXY_CONF_DIR="$HOME/.config/dotfiles"
+_DOTFILES_PROXY_CONF_FILE="$_DOTFILES_PROXY_CONF_DIR/proxy.conf"
+
+_dotfiles_proxy_valid_port() {
+    local port=${1:-}
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+}
+
+_dotfiles_proxy_read_disk_port() {
+    local line
+    [[ -f $_DOTFILES_PROXY_CONF_FILE ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        line=${line#PORT=}
+        if _dotfiles_proxy_valid_port "$line"; then
+            printf '%s\n' "$line"
+            return 0
+        fi
+    done < "$_DOTFILES_PROXY_CONF_FILE"
+    return 1
+}
+
+_dotfiles_proxy_write_disk_port() {
+    local port=$1
+    local pending
+    mkdir -p -- "$_DOTFILES_PROXY_CONF_DIR"
+    pending=$(mktemp "$_DOTFILES_PROXY_CONF_DIR/.proxy.conf.XXXXXX") || return 1
+    printf 'PORT=%s\n' "$port" > "$pending"
+    chmod 644 "$pending"
+    mv -fT -- "$pending" "$_DOTFILES_PROXY_CONF_FILE"
+}
+
+_dotfiles_proxy_init_session_port() {
+    local disk_port
+    if disk_port=$(_dotfiles_proxy_read_disk_port); then
+        _DOTFILES_PROXY_DEFAULT_PORT=$disk_port
+    else
+        _DOTFILES_PROXY_DEFAULT_PORT=$_DOTFILES_PROXY_BUILTIN_PORT
+    fi
+    _DOTFILES_PROXY_PORT=$_DOTFILES_PROXY_DEFAULT_PORT
+}
+
+# 同步实际导出的非空代理变量及当前选中端口到当前 tmux pane。
+# 保留进入函数时的退出码，避免影响提示符中的上一条命令状态。
+_dotfiles_sync_proxy_env() {
+    local saved_status=$?
+    [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] || return "$saved_status"
+
+    local name declaration attributes state=off
+    for name in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
+        [[ -n ${!name-} ]] || continue
+        declaration=$(declare -p "$name" 2>/dev/null) || continue
+        attributes=${declaration#declare -}
+        attributes=${attributes%% *}
+        if [[ $attributes == *x* ]]; then
+            state=on
+            break
+        fi
+    done
+
+    # 每次提示符都同步，确保退出嵌套 shell 后可恢复外层 shell 的状态。
+    command tmux set-option -p -t "$TMUX_PANE" @proxy_env "$state" 2>/dev/null || :
+    if [[ -n ${_DOTFILES_PROXY_PORT:-} ]]; then
+        command tmux set-option -p -t "$TMUX_PANE" @proxy_port "$_DOTFILES_PROXY_PORT" 2>/dev/null || :
+    fi
+    return "$saved_status"
+}
+
+_dotfiles_proxy_enable_port() {
+    local port=$1
+    _DOTFILES_PROXY_PORT=$port
+    export http_proxy="http://127.0.0.1:${port}"
+    export https_proxy="http://127.0.0.1:${port}"
+    export HTTPS_PROXY="http://127.0.0.1:${port}"
+    export all_proxy="socks5h://127.0.0.1:${port}"
+    export ALL_PROXY="socks5h://127.0.0.1:${port}"
+    # 不设置 HTTP_PROXY，清除可能遗留的不同地址。
+    unset HTTP_PROXY
+    _dotfiles_sync_proxy_env
+    if [[ -n ${TMUX:-} ]]; then
+        command tmux refresh-client -S 2>/dev/null || :
+    fi
+    printf 'Proxy ON (port: %s; HTTP: %s; SOCKS: %s)\n' "$port" "$http_proxy" "$all_proxy"
+}
+
+_dotfiles_proxy_strip_block() {
+    local file=$1
+    local output=$2
+    awk '
+        $0 == "# >>> forlwow/dotfiles:proxy >>>" {
+            if (inside != "" || seen_proxy++) exit 1
+            inside = "proxy"
+            next
+        }
+        $0 == "# <<< forlwow/dotfiles:proxy <<<" {
+            if (inside != "proxy") exit 1
+            inside = ""
+            next
+        }
+        $0 == "# >>> forlwow/dotfiles:tmux >>>" {
+            if (inside != "" || seen_tmux++) exit 1
+            inside = "tmux"
+            print
+            next
+        }
+        $0 == "# <<< forlwow/dotfiles:tmux <<<" {
+            if (inside != "tmux") exit 1
+            inside = ""
+            print
+            next
+        }
+        $0 == "# >>> forlwow/dotfiles >>>" {
+            if (inside != "" || seen_legacy++) exit 1
+            inside = "legacy"
+            print
+            next
+        }
+        $0 == "# <<< forlwow/dotfiles <<<" {
+            if (inside != "legacy") exit 1
+            inside = ""
+            print
+            next
+        }
+        inside == "proxy" { next }
+        { print }
+        END { if (inside != "") exit 1 }
+    ' "$file" > "$output"
+}
+
+_dotfiles_proxy_remove() {
+    local stage_dir tmp_backup backup_dir changed_any=0
+    local bashrc="$HOME/.bashrc"
+    local tmux_conf="$HOME/.tmux.conf"
+    local bashrc_changed=0 tmux_changed=0
+    local dest pending
+
+    if [[ -L "$bashrc" && ! -f "$bashrc" ]]; then
+        printf 'Cannot update a broken .bashrc symlink.\n' >&2
+        return 1
+    fi
+
+    stage_dir=$(mktemp -d) || return 1
+
+    if [[ -f "$bashrc" ]]; then
+        if ! _dotfiles_proxy_strip_block "$bashrc" "$stage_dir/.bashrc"; then
+            rm -rf -- "$stage_dir"
+            printf 'Invalid dotfiles marker block in %s; no files changed.\n' "$bashrc" >&2
+            return 1
+        fi
+        if ! bash -n "$stage_dir/.bashrc"; then
+            rm -rf -- "$stage_dir"
+            printf 'Updated .bashrc failed syntax check; no files changed.\n' >&2
+            return 1
+        fi
+        if ! cmp -s -- "$stage_dir/.bashrc" "$bashrc"; then
+            bashrc_changed=1
+            changed_any=1
+        fi
+    fi
+
+    if [[ -f "$tmux_conf" ]]; then
+        if ! _dotfiles_proxy_strip_block "$tmux_conf" "$stage_dir/.tmux.conf"; then
+            rm -rf -- "$stage_dir"
+            printf 'Invalid dotfiles marker block in %s; no files changed.\n' "$tmux_conf" >&2
+            return 1
+        fi
+        if ! cmp -s -- "$stage_dir/.tmux.conf" "$tmux_conf"; then
+            tmux_changed=1
+            changed_any=1
+        fi
+    fi
+
+    if [[ -f "$_DOTFILES_PROXY_CONF_FILE" || -f "$_DOTFILES_PROXY_CONF_DIR/proxy.sh" || -f "$_DOTFILES_PROXY_CONF_DIR/tmux-proxy-status.sh" ]]; then
+        changed_any=1
+    fi
+
+    if (( changed_any )); then
+        mkdir -p -- "$_DOTFILES_PROXY_CONF_DIR"
+        tmp_backup=$(mktemp -d "$_DOTFILES_PROXY_CONF_DIR/.backup-staging.XXXXXX") || {
+            rm -rf -- "$stage_dir"
+            return 1
+        }
+        chmod 700 "$tmp_backup"
+        local backed_up=0
+        if (( bashrc_changed )); then
+            cp -pL -- "$bashrc" "$tmp_backup/.bashrc"
+            backed_up=1
+        fi
+        if (( tmux_changed )); then
+            cp -pL -- "$tmux_conf" "$tmp_backup/.tmux.conf"
+            backed_up=1
+        fi
+        local f
+        for f in proxy.conf proxy.sh tmux-proxy-status.sh; do
+            if [[ -f "$_DOTFILES_PROXY_CONF_DIR/$f" ]]; then
+                cp -pL -- "$_DOTFILES_PROXY_CONF_DIR/$f" "$tmp_backup/$f"
+                backed_up=1
+            fi
+        done
+
+        backup_dir="$_DOTFILES_PROXY_CONF_DIR/backup"
+        if (( backed_up )); then
+            rm -rf -- "$backup_dir"
+            mv -- "$tmp_backup" "$backup_dir"
+        else
+            rm -rf -- "$tmp_backup"
+        fi
+    fi
+
+    if (( bashrc_changed )); then
+        dest="$bashrc"
+        if [[ -L "$dest" ]]; then
+            dest=$(readlink -f -- "$dest")
+        fi
+        pending=$(mktemp "$(dirname -- "$dest")/.dotfiles-write.XXXXXX") || {
+            rm -rf -- "$stage_dir"
+            return 1
+        }
+        cp -- "$stage_dir/.bashrc" "$pending"
+        chmod --reference="$dest" "$pending"
+        mv -fT -- "$pending" "$dest"
+    fi
+
+    if (( tmux_changed )); then
+        dest="$tmux_conf"
+        if [[ -L "$dest" ]]; then
+            dest=$(readlink -f -- "$dest")
+        fi
+        pending=$(mktemp "$(dirname -- "$dest")/.dotfiles-write.XXXXXX") || {
+            rm -rf -- "$stage_dir"
+            return 1
+        }
+        cp -- "$stage_dir/.tmux.conf" "$pending"
+        chmod --reference="$dest" "$pending"
+        mv -fT -- "$pending" "$dest"
+    fi
+
+    rm -rf -- "$stage_dir"
+    rm -f -- \
+        "$_DOTFILES_PROXY_CONF_FILE" \
+        "$_DOTFILES_PROXY_CONF_DIR/proxy.sh" \
+        "$_DOTFILES_PROXY_CONF_DIR/tmux-proxy-status.sh"
+
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+
+    if command -v tmux >/dev/null 2>&1 && command tmux has-session 2>/dev/null; then
+        local pane
+        while IFS= read -r pane; do
+            [[ -n $pane ]] || continue
+            command tmux set-option -p -u -t "$pane" @proxy_env 2>/dev/null || :
+            command tmux set-option -p -u -t "$pane" @proxy_port 2>/dev/null || :
+        done < <(command tmux list-panes -a -F '#{pane_id}' 2>/dev/null || :)
+        if [[ -f "$tmux_conf" ]]; then
+            command tmux source-file "$tmux_conf" 2>/dev/null || :
+        fi
+        command tmux refresh-client -S 2>/dev/null || :
+    fi
+
+    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+        local _new_pc=() _item
+        for _item in "${PROMPT_COMMAND[@]}"; do
+            [[ $_item == '_dotfiles_sync_proxy_env' ]] && continue
+            _new_pc+=("$_item")
+        done
+        if (( ${#_new_pc[@]} )); then
+            PROMPT_COMMAND=("${_new_pc[@]}")
+        else
+            unset PROMPT_COMMAND
+        fi
+    elif [[ -n ${PROMPT_COMMAND:-} ]]; then
+        PROMPT_COMMAND=${PROMPT_COMMAND//_dotfiles_sync_proxy_env/}
+        PROMPT_COMMAND=${PROMPT_COMMAND//;;/;}
+        PROMPT_COMMAND=${PROMPT_COMMAND#;}
+        PROMPT_COMMAND=${PROMPT_COMMAND%;}
+        [[ -n $PROMPT_COMMAND ]] || unset PROMPT_COMMAND
+    fi
+
+    printf 'Proxy component removed.\n'
+    if (( changed_any )); then
+        printf 'Backup: %s\n' "$_DOTFILES_PROXY_CONF_DIR/backup"
+    fi
+
+    unset _DOTFILES_PROXY_BUILTIN_PORT _DOTFILES_PROXY_CONF_DIR _DOTFILES_PROXY_CONF_FILE
+    unset _DOTFILES_PROXY_DEFAULT_PORT _DOTFILES_PROXY_PORT
+    unset -f proxy unproxy _dotfiles_sync_proxy_env \
+        _dotfiles_proxy_valid_port _dotfiles_proxy_read_disk_port \
+        _dotfiles_proxy_write_disk_port _dotfiles_proxy_init_session_port \
+        _dotfiles_proxy_enable_port _dotfiles_proxy_strip_block \
+        _dotfiles_proxy_remove
+}
+
+# 清除旧 alias，避免函数定义与原有 proxy/unproxy 别名冲突。
+unalias proxy unproxy 2>/dev/null || :
+
+unproxy() {
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+    _dotfiles_sync_proxy_env
+    if [[ -n ${TMUX:-} ]]; then
+        command tmux refresh-client -S 2>/dev/null || :
+    fi
+    printf 'Proxy OFF\n'
+}
+
+proxy() {
+    if (( $# == 0 )); then
+        _dotfiles_proxy_enable_port "${_DOTFILES_PROXY_DEFAULT_PORT:-$_DOTFILES_PROXY_BUILTIN_PORT}"
+        return 0
+    fi
+
+    case "$1" in
+        off)
+            if (( $# != 1 )); then
+                printf 'Usage: proxy off\n' >&2
+                return 2
+            fi
+            unproxy
+            ;;
+        default)
+            if (( $# == 1 )); then
+                local disk_port
+                if disk_port=$(_dotfiles_proxy_read_disk_port); then
+                    printf 'Global default port (disk): %s\n' "$disk_port"
+                else
+                    printf 'Global default port (disk): %s (built-in default)\n' "$_DOTFILES_PROXY_BUILTIN_PORT"
+                fi
+                printf 'Current shell default port: %s\n' "${_DOTFILES_PROXY_DEFAULT_PORT:-$_DOTFILES_PROXY_BUILTIN_PORT}"
+                return 0
+            elif (( $# == 2 )) && [[ $2 == --reset ]]; then
+                rm -f -- "$_DOTFILES_PROXY_CONF_FILE"
+                printf 'Reset global default port to built-in %s (applies to new Bash shells).\n' "$_DOTFILES_PROXY_BUILTIN_PORT"
+                return 0
+            elif (( $# == 2 )); then
+                if ! _dotfiles_proxy_valid_port "$2"; then
+                    printf 'Invalid port: %s (expected 1-65535)\n' "$2" >&2
+                    return 1
+                fi
+                _dotfiles_proxy_write_disk_port "$2"
+                printf 'Saved global default port: %s (applies to new Bash shells).\n' "$2"
+                return 0
+            else
+                printf 'Usage: proxy default [<port> | --reset]\n' >&2
+                return 2
+            fi
+            ;;
+        remove)
+            if (( $# != 1 )); then
+                printf 'Usage: proxy remove\n' >&2
+                return 2
+            fi
+            _dotfiles_proxy_remove
+            ;;
+        -h|--help|help)
+            cat <<'USAGE'
+Usage:
+  proxy                   Enable proxy with this shell's startup default port
+  proxy <port>            Temporarily switch proxy and tmux pane port check
+  proxy default           Show global (disk) and current shell default ports
+  proxy default <port>    Save new global default port for future Bash shells
+  proxy default --reset   Clear saved default port (new shells use 7890)
+  proxy off | unproxy     Disable proxy in current Bash (keeps last port check)
+  proxy remove            Uninstall proxy component and remove tmux proxy status
+USAGE
+            ;;
+        *)
+            if (( $# == 1 )) && _dotfiles_proxy_valid_port "$1"; then
+                _dotfiles_proxy_enable_port "$1"
+                return 0
+            fi
+            printf 'Invalid proxy argument: %s\nRun "proxy --help" for usage.\n' "$*" >&2
+            return 2
+            ;;
+    esac
+}
+
+_dotfiles_proxy_init_session_port
+
+# 保留原有 PROMPT_COMMAND（包括数组形式），并避免重复加载时重复添加。
+# 放在末尾，使其他提示符钩子对代理环境的修改也能被检测到。
+if [[ ${PROMPT_COMMAND[*]-} != *'_dotfiles_sync_proxy_env'* ]]; then
+    PROMPT_COMMAND=("${PROMPT_COMMAND[@]}" '_dotfiles_sync_proxy_env')
+fi
+_dotfiles_sync_proxy_env
+__DOTFILES_EMBED_PROXY_BASHRC__
+}
+
+write_proxy_status_sh() {
+    cat <<'__DOTFILES_EMBED_PROXY_STATUS_SH__'
+#!/usr/bin/env bash
+# 输出当前 tmux pane 对应的代理端口与 TCP 监听状态。
+set -euo pipefail
+
+port=${1:-}
+if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+    port=""
+    conf="$HOME/.config/dotfiles/proxy.conf"
+    if [[ -f $conf ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            line=${line%$'\r'}
+            line=${line#PORT=}
+            if [[ $line =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$line >= 1 && 10#$line <= 65535 )); then
+                port=$line
+                break
+            fi
+        done < "$conf"
+    fi
+fi
+: "${port:=7890}"
+
+if ! command -v ss >/dev/null 2>&1; then
+    printf '#[bg=#313244]#[fg=#f9e2af] PORT:%s N/A ' "$port"
+elif ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .; then
+    printf '#[bg=#313244]#[fg=#a6e3a1]#[bold] PORT:%s ON ' "$port"
+else
+    printf '#[bg=#313244]#[fg=#f38ba8] PORT:%s OFF ' "$port"
+fi
+__DOTFILES_EMBED_PROXY_STATUS_SH__
 }
 
 valid_port() {
@@ -249,6 +735,7 @@ run_interactive_menu() {
         "Bash 代理命令与端口切换（装有 tmux 时同步状态栏）"
     )
     local -a checked=("$1" "$2")
+    local tty_fd=$3
     local cursor=0
     local key rest i mark prefix
 
@@ -279,14 +766,14 @@ run_interactive_menu() {
     draw_menu
 
     while true; do
-        IFS= read -rsn1 key || {
+        IFS= read -rsn1 -u "$tty_fd" key || {
             cleanup_tty
             trap - EXIT INT TERM
             printf '\nCanceled.\n'
             exit 130
         }
         if [[ $key == $'\x1b' ]]; then
-            IFS= read -rsn2 -t 0.1 rest || rest=""
+            IFS= read -rsn2 -t 0.1 -u "$tty_fd" rest || rest=""
             case "$rest" in
                 '[A'|'OA') cursor=$(( (cursor + 1) % 2 )) ;;
                 '[B'|'OB') cursor=$(( (cursor + 1) % 2 )) ;;
@@ -319,10 +806,11 @@ run_interactive_menu() {
 
 prompt_proxy_port() {
     local default_port=$1
+    local tty_fd=$2
     local input
     while true; do
         printf '请输入代理默认端口 [%s]: ' "$default_port"
-        if ! IFS= read -r input; then
+        if ! IFS= read -r -u "$tty_fd" input; then
             printf '\nCanceled.\n'
             exit 130
         fi
@@ -394,17 +882,7 @@ if [[ -n $cli_port ]]; then
     fi
 fi
 
-repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -n ${HOME:-} && -d $HOME ]] || { printf 'HOME must be an existing directory.\n' >&2; exit 1; }
-
-for source_file in \
-    components/tmux/tmux.conf \
-    components/tmux/bashrc.sh \
-    components/proxy/tmux.conf \
-    components/proxy/bashrc.sh \
-    components/proxy/tmux-proxy-status.sh; do
-    [[ -f "$repo_dir/$source_file" ]] || { printf 'Missing source file: %s\n' "$source_file" >&2; exit 1; }
-done
 
 conf_dir="$HOME/.config/dotfiles"
 for target in \
@@ -454,10 +932,16 @@ fi
 
 proxy_port=""
 if (( ! cli_mode )); then
-    if [[ ! -t 0 || ! -t 1 ]]; then
+    tty_fd=""
+    if [[ -t 0 && -t 1 ]]; then
+        tty_fd=0
+    elif [[ -t 1 ]] && { exec 3</dev/tty; } 2>/dev/null; then
+        tty_fd=3
+    else
         printf 'Non-interactive terminal: specify --tmux and/or --proxy (run with --help for usage).\n' >&2
         exit 2
     fi
+
     if (( installed_tmux || installed_proxy )); then
         default_tmux=$installed_tmux
         default_proxy=$installed_proxy
@@ -465,14 +949,16 @@ if (( ! cli_mode )); then
         default_tmux=1
         default_proxy=1
     fi
-    run_interactive_menu "$default_tmux" "$default_proxy"
+    run_interactive_menu "$default_tmux" "$default_proxy" "$tty_fd"
     if (( ! sel_tmux && ! sel_proxy )); then
+        [[ $tty_fd == 3 ]] && exec 3<&-
         printf 'No components selected; nothing to do.\n'
         exit 0
     fi
     if (( sel_proxy )); then
-        prompt_proxy_port "${saved_port:-$BUILTIN_DEFAULT_PORT}"
+        prompt_proxy_port "${saved_port:-$BUILTIN_DEFAULT_PORT}" "$tty_fd"
     fi
+    [[ $tty_fd == 3 ]] && exec 3<&-
 else
     if (( ! sel_tmux && ! sel_proxy )); then
         printf 'Specify at least one component (--tmux and/or --proxy).\n' >&2
@@ -511,13 +997,13 @@ EOF
 
 {
     printf '# >>> forlwow/dotfiles:tmux >>>\n'
-    cat "$repo_dir/components/tmux/tmux.conf"
+    write_tmux_conf
     printf '# <<< forlwow/dotfiles:tmux <<<\n'
 } > "$stage_dir/tmux.tmux.block"
 
 {
     printf '# >>> forlwow/dotfiles:proxy >>>\n'
-    cat "$repo_dir/components/proxy/tmux.conf"
+    write_proxy_tmux_conf
     printf '# <<< forlwow/dotfiles:proxy <<<\n'
 } > "$stage_dir/tmux.proxy.block"
 
@@ -535,13 +1021,13 @@ add_staged_file() {
 }
 
 if (( sel_tmux )); then
-    cp -- "$repo_dir/components/tmux/bashrc.sh" "$stage_dir/tmux.sh"
+    write_tmux_bashrc > "$stage_dir/tmux.sh"
     bash -n "$stage_dir/tmux.sh"
     add_staged_file "$stage_dir/tmux.sh" "$conf_dir/tmux.sh" "tmux.sh" "644"
 fi
 
 if (( sel_proxy )); then
-    cp -- "$repo_dir/components/proxy/bashrc.sh" "$stage_dir/proxy.sh"
+    write_proxy_bashrc > "$stage_dir/proxy.sh"
     bash -n "$stage_dir/proxy.sh"
     add_staged_file "$stage_dir/proxy.sh" "$conf_dir/proxy.sh" "proxy.sh" "644"
 
@@ -551,7 +1037,7 @@ fi
 
 # Install tmux-proxy-status.sh whenever both tmux and proxy are active.
 if (( final_tmux && final_proxy )); then
-    cp -- "$repo_dir/components/proxy/tmux-proxy-status.sh" "$stage_dir/tmux-proxy-status.sh"
+    write_proxy_status_sh > "$stage_dir/tmux-proxy-status.sh"
     bash -n "$stage_dir/tmux-proxy-status.sh"
     add_staged_file "$stage_dir/tmux-proxy-status.sh" "$conf_dir/tmux-proxy-status.sh" "tmux-proxy-status.sh" "755"
 fi
